@@ -1,0 +1,8 @@
+Levels: 0-33
+StartingUserName: bandit0
+StartingLevel: 0
+StartingSecret: bandit0
+UserNamePattern: bandit${level}
+Site: https://overthewire.org/wargames/bandit/
+Category: Linux
+Difficulty: Beginner
