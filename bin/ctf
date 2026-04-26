@@ -1,0 +1,437 @@
+#!/bin/bash
+
+source "${HOME}/lib/bash-logger.sh"
+
+#=================== Globals ===================#
+export DEBUG
+export TRACE
+export CTF_GAME
+export CTF_DIR
+export CTF_LEVEL
+export CTF_STATE_FILE
+export ctf_name=""
+export ctf_type=""
+export server=""
+export user=""
+export port=""
+export level=""
+export secret=""
+export RED="\e[31m"
+export GREEN="\e[32m"
+export YELLOW="\e[33m"
+export BLUE="\e[34m"
+export PURPLE="\e[35m"
+export CYAN="\e[36m"
+export RST="\e[0m"
+
+#--------------- Defaults ---------------#
+CTF_DIR="${HOME}/CTF"
+DEBUG="${DEBUG:-False}"
+TRACE="${TRACE:-False}"
+CTF_GAME="${CTF_GAME:-none}"
+CTF_LEVEL="${CTF_LEVEL:-0}"
+CTF_STATE_FILE="${CTF_STATE_FILE:-${HOME}/.ctf_active}"
+
+#--------------- Arrays & Maps ---------------#
+declare -a CTF_TYPES=("ssh" "http" "mixed" "cloud")
+
+#--------------- Function Defs ---------------#
+usage() {
+    local script=$(basename $0)
+    local host="$(printf "%.13s\n" ${HOSTNAME})..."
+    cat <<EOF
+Capture The Flag (CTF) helper script for keeping track of current levels, notes, and  
+
+Type: Mutating
+
+Usage: ${script} <command> [args] [options]
+
+Commands:
+    advance            Advance to the next CTF level/challenge
+    init <name>        Initialize a new CTF workspace and config stub
+    ls                 List out the current CTF's that have been configured
+    start <name>       Load and display an existing CTF config
+    status             Display the current CTF context and status including level
+    note               Open the note file for the active CTF
+    connect            Connect to the active CTF target
+    archive            Archive the current level state
+    help               Display this help menu
+
+Options:
+    -d, --debug        Enable debugging
+    -t, --trace        Enable tracing
+    -h, --help         Display this help menu
+
+Defaults:
+    CTF Directory:  ${CTF_DIR}
+
+Examples:
+    # To initialize a new CTF game
+    [${USER}@${host}]$ ${script} init "bandit"
+
+    # To start/switch to a CTF game you already have initialized
+    [${USER}@${host}]$ ${script} start bandit
+
+    # To see the current status of a CTF
+    [${USER}@${host}]$ ${script} status
+
+    # To show this help/usage message
+    [${USER}@${host}]$ ${script} help
+EOF
+    printf "CTF Supported Types: \n"
+    printf "    - %s\n" ${CTF_TYPES[*]}
+    printf "For all questions and comments please send them to sending.grounds@gmail.com\n"
+}
+
+todo() {
+    local feature=$1
+    printf "TODO: %s is not implemented yet.\n" "${feature}"
+}
+
+ctf_list() {
+    local ctfInitialList=()
+    local ctfList=()
+
+    if [[ ! -d "${CTF_DIR}" ]]; then
+        printf "[WARN] The CTF Directory has not been setup yet. You need to initialize first\n"
+        exit 1
+    fi
+
+    # We want to list out CTF that are fully initialized - so .<ctf_name> that matches the parent directory and that is non-empty
+    mapfile -t ctfInitialList < <(find "${CTF_DIR}" -mindepth 1 -maxdepth 1 -type d ! -name ".*" -printf '%f\n')
+    for dir in "${ctfInitialList[@]}"; do
+        if [[ -s "${CTF_DIR}/${dir}/.${dir}" ]]; then
+            ctfList+=("${dir}")
+        fi
+    done
+
+    if (( ${#ctfInitialList[@]} > 0 )) && (( ${#ctfList[@]} == 0 )) ; then
+        printf "No configured CTFs found. However there are un-initialized CTF directories: \n"
+        printf "  - %s\n" "${ctfInitialList[@]}"
+        return 0
+    elif (( ${#ctfList[@]} == 0 )); then
+        printf "No configured CTFs found in: %s\n" "${CTF_DIR}"
+        return 0
+    fi
+
+    printf "Available CTFs:\n"
+    printf "  - %s\n" "${ctfList[@]}"
+}
+
+load_ctf_config() {
+    local target_name=${1,,}
+    local ctf_file
+
+    if [[ -z "${target_name}" ]]; then
+        log_error "No CTF name provided."
+        return 1
+    fi
+
+    ctf_file="${CTF_DIR}/${target_name}/.${target_name}"
+    if [[ ! -f "${ctf_file}" ]]; then
+        printf "The CTF \"%s\" does not exist or has not been set up yet.\n" "${target_name}" >&2
+        return 1
+    fi
+
+    # shellcheck disable=SC1090
+    source "${ctf_file}"
+
+    export CTF_GAME="${target_name}"
+    export CTF_LEVEL="${level:-0}"
+    return 0
+}
+
+set_active_ctf() {
+    local target_name=${1,,}
+
+    mkdir -p "${CTF_DIR}"
+    printf "%s\n" "${target_name}" > "${CTF_STATE_FILE}"
+}
+
+load_active_ctf() {
+    local active_name=""
+
+    if [[ ! -f "${CTF_STATE_FILE}" ]]; then
+        log_error "No active CTF is set. Run 'ctf start <name>' first."
+        return 1
+    fi
+
+    read -r active_name < "${CTF_STATE_FILE}"
+    if [[ -z "${active_name}" ]]; then
+        log_error "Active CTF state file is empty. Run 'ctf start <name>' again."
+        return 1
+    fi
+
+    load_ctf_config "${active_name}"
+}
+
+print_ctf_details() {
+    printf "CTF: ${BLUE}%s${RST}\n" "${CTF_GAME}"
+    printf "Level: ${RED}%s${RST}\n" "${level:-UNKNOWN}"
+    printf "User: %s\n" "${user:-UNKNOWN}"
+    printf "Server: %s\n" "${server:-UNKNOWN}"
+    printf "Port: %s\n" "${port:-UNKNOWN}"
+    printf "Type: %s\n" "${ctf_type:-UNKNOWN}"
+    printf "Workspace: %s\n" "${CTF_DIR}/${CTF_GAME}"
+}
+
+ctf_start() {
+    local ctf_name=${1,,}
+
+    if [[ -z "${ctf_name}" ]]; then
+        ctf_list
+        return 0
+    fi
+
+    load_ctf_config "${ctf_name}" || return 1
+    set_active_ctf "${ctf_name}"
+    print_ctf_details
+}
+
+ctf_note() {
+    local note_file
+
+    note_file="${CTF_DIR}/${CTF_GAME}/.note"
+    mkdir -p "${CTF_DIR}/${CTF_GAME}"
+    touch "${note_file}"
+
+    log_info "Opening note for CTF: ${CTF_GAME}"
+    ${EDITOR:-vi} "${note_file}"
+}
+
+ctf_status() {
+    load_active_ctf || return 1
+    print_ctf_details
+}
+
+ctf_archive() {
+    local ctf_file=""
+    local ctf_archive_dir=""
+    local ctf_archive_file=""
+    local ctf_note_archive_file=""
+
+    # Guard check to ensure we have a configuration file/something to archive
+    if [[ -z "${CTF_GAME}" ]] || [[ -z "${level}" ]]; then
+        log_error "Could not determine current CTF name or level. Have you ran 'ctf start <name>' yet?"
+        sleep .5
+        usage
+        return 1
+    fi
+
+    ctf_file="${CTF_DIR}/${ctf_name}/.${ctf_name}"
+    ctf_archive_dir="${CTF_DIR}/${ctf_name}/archive"
+    ctf_archive_file="${ctf_archive_dir}/${ctf_name}-lvl_${level:-0}"
+    ctf_note_archive_file="${ctf_archive_dir}/${ctf_name}-lvl_${level:-0}.note"
+    log_debug "Archiving CTF state file: %s to %s\n" "${ctf_file}" "${ctf_archive_file}"
+
+    if [[ ! -d "${ctf_archive_dir}" ]]; then
+        log_warn "Archive directory did not exist. Creating..."
+        mkdir -p "${CTF_DIR}/${ctf_name}/archive"
+    fi
+
+    printf "Archiving current level to: %s\n" "${ctf_archive_file}"
+    cp "${ctf_file}" "${ctf_archive_file}" || {
+        log_error "Failed to archive the CTF state file"
+        return 1
+    }
+    cp "${CTF_DIR}/${CTF_GAME}/.note" "${ctf_note_archive_file}" || {
+        log_error "Failed to archive the CTF note file"
+        return 1
+    }
+}
+
+ctf_advance(){
+    local new_level
+    local new_user=""
+    local new_secret=""
+
+    if [[ -z "${level}" ]]; then
+        log_error "Could not determine current level. Unable to advance without an existing level to reference"
+        return 1
+    fi
+
+    # auto increment the level
+    (( new_level = level + 1))
+
+    printf "Updating Level (current - %s) to: %s\n" "${level}" "${new_level}"
+    read -r -p "Update Secret/Password (current: ${secret:-NOT_SET}): " new_secret
+
+    if [[ -n ${user_pattern} ]]; then
+        # CTF user pattern is set, so we can automatically advance it
+        new_user=$(echo "${user}" | sed "s/[0-9]\+/${level}/g")
+    else
+        read -r -p "Update User (current: ${user:-NOT_SET}): " new_user
+    fi
+
+    printf "[INFO] Updating CTF state and archiving previous state\n"
+
+    if [[ -z ${new_secret} ]]; then
+        log_warn "You must set a new secret/password in order to advance the level"
+        return 1
+    elif [[ -z ${new_user} ]]; then
+        log_warn "You must set a new user in order to advance the level"
+        return 1
+    fi
+    ctf_archive || {
+        log_warn "Unable to archive the current state. You can advance, but prior state maybe lost"
+        read -r -p "Do you wish to advance? " answer
+        [[ ! ${answer} =~ ^[yY](eEsS)?$ ]] && return 1
+    }
+
+    sed -i \
+      -e "s/^export user=.*/export user=\"${new_user}\"/" \
+      -e "s/^export level=.*/export level=\"${new_level}\"/" \
+      -e "s/^export secret=.*/export secret=\"${new_secret}\"/" \
+      "${CTF_DIR}/${CTF_GAME}/.${CTF_GAME}"
+    printf "CTF \"%s\" has been advanced to the next level/challenge\n" "${CTF_GAME}"
+}
+
+ctf_connect() {
+    load_active_ctf || return 1
+
+    case "${ctf_type}" in
+        ssh)
+            printf "Active target: %s@%s:%s\n" "${user}" "${server}" "${port}"
+            if [[ -n "${secret}" ]]; then
+                printf "Password/Secret: ${RED}%s${RST}\n" "${secret}"
+            else
+                printf "No password has been set\n"
+            fi
+            printf "connecting..."
+            ssh "${user}@${server}" -p "${port}"
+            ;;
+        *)
+            printf "Active target type: %s\n" "${ctf_type:-UNKNOWN}"
+            todo "connect"
+            ;;
+    esac
+}
+
+ctf_init() {
+    local ctf_name=${1,,}
+    local ctf_dir
+    local ctf_file
+    local ctf_type=""
+    local server=""
+    local user=""
+    local port=""
+
+    if [[ -z "${ctf_name}" ]]; then
+        log_error "Usage: ctf init <name>"
+        return 1
+    fi
+
+    ctf_dir="${CTF_DIR}/${ctf_name}"
+    ctf_file="${CTF_DIR}/${ctf_name}/.${ctf_name}"
+
+    mkdir -p "${ctf_dir}/archive"
+
+    if [[ -f "${ctf_file}" ]]; then
+        log_warn "CTF config file already exists: ${ctf_file}"
+        return 1
+    fi
+
+    read -r -p "CTF Type (ssh, http, cloud, mixed): " ctf_type
+    case "${ctf_type}" in
+        ssh)
+            read -r -p "CTF Server FQDN or IP: " server
+            read -r -p "CTF User: " user
+            read -r -p "CTF Port (default 22): " port
+            ;;
+        http|cloud|mixed)
+            ;;
+        *)
+            log_error "Unsupported CTF type: ${ctf_type}"
+            return 1
+            ;;
+    esac
+
+    cat > "${ctf_file}" <<EOF
+export ctf_name="${ctf_name}"
+export ctf_type="${ctf_type}"
+export server="${server:-N/A}"
+export user="${user:-N/A}"
+export port="${port:-22}"
+export level="0"
+export secret=""
+
+declare -a learn_more=()
+EOF
+
+    touch "${ctf_dir}/.note"
+    log_info "Created CTF scaffold: ${ctf_name}"
+    printf "Config: %s\n" "${ctf_file}"
+    printf "Workspace: %s\n" "${ctf_dir}"
+}
+
+main() {
+    local command=""
+
+    while (( $# > 0 )); do
+        case "$1" in
+            -d|--debug)
+                DEBUG="True"
+                shift
+                ;;
+            -t|--trace)
+                TRACE="True"
+                shift
+                ;;
+            -h|--help|help)
+                usage
+                return 0
+                ;;
+            advance|init|ls|start|status|note|connect|archive)
+                command="$1"
+                shift
+                break
+                ;;
+            *)
+                log_error "Unknown argument: $1"
+                usage
+                return 1
+                ;;
+        esac
+    done
+
+    case "${command}" in
+        advance)
+            load_active_ctf || return 1
+            ctf_advance
+            ;;
+        init)
+            ctf_init "$1"
+            ;;
+        ls)
+           ctf_list
+            ;;
+        start)
+            ctf_start "$1"
+            ;;
+        status)
+            ctf_status
+            ;;
+        note)
+            load_active_ctf || return 1
+            ctf_note
+            ;;
+        connect)
+            ctf_connect
+            ;;
+        archive)
+            load_active_ctf || return 1
+            ctf_archive
+            ;;
+        "")
+            usage
+            return 1
+            ;;
+    esac
+}
+
+#--------------- Function Defs ---------------#
+# Guard to prevent execution if this script is sourced
+# such as when creating unit tests with Bats-core
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi
